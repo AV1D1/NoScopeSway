@@ -1,0 +1,26 @@
+# No Scope Sway
+
+Optional aim-down-sights sway and drift removal, optional scoped recoil removal, and a fixed hip-fire crosshair. CoD4 Promod sniper style.
+
+In co-op, each player who wants a steady scope needs this installed, including people who joined.
+
+Requires the [Willow2 Python SDK](https://github.com/bl-sdk/willow2-mod-manager) (`mods_base`) for Borderlands 2, The Pre-Sequel, and Assault on Dragon Keep.
+
+## Install
+
+1. Download `NoScopeSway.sdkmod` from the [latest release](https://github.com/AV1D1/NoScopeSway/releases/latest).
+2. Put it in the game's `sdk_mods` folder.
+3. Enable **No Scope Sway** in the mod menu.
+
+## Options
+
+- **Remove Sway And Drift** — while aiming down sights, hold your accuracy pool at zero.
+- **Remove Scoped Recoil** — while aiming down sights, weapon kick and zoomed recoil scale are zero.
+- **Constant Crosshair** — draw a fixed center crosshair while you are not aiming down sights.
+- **Crosshair Opacity** — 0 is invisible and 100 is fully solid.
+
+## Credits
+
+Original mod by [AV1D1](https://github.com/AV1D1).
+
+The Nexus page is [Remove Scope Sway](https://www.nexusmods.com/borderlands2/mods/733).

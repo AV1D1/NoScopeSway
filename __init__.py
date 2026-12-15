@@ -1,0 +1,888 @@
+"""
+No Scope Sway
+
+The pawn's HealthPool is a struct. Its Data field is the live health
+resource, and that resource's owner is the only manager this mod edits.
+"""
+
+from __future__ import annotations
+
+import unrealsdk
+from mods_base import BoolOption, SliderOption, build_mod, get_pc, hook
+from unrealsdk.hooks import Type
+from unrealsdk.unreal import BoundFunction, UObject, WrappedStruct
+
+LOG = "[No Scope Sway]"
+_ZOOMED = (1, 2)
+
+remove_sway = BoolOption(
+    "Remove Sway And Drift",
+    True,
+    description="While aiming down sights, hold your accuracy pool at zero.",
+)
+remove_recoil = BoolOption(
+    "Remove Scoped Recoil",
+    True,
+    description="While aiming down sights, weapon kick and zoomed recoil scale are zero.",
+)
+constant_crosshair = BoolOption(
+    "Constant Crosshair",
+    True,
+    description="Draw a fixed center crosshair while you are not aiming down sights.",
+)
+crosshair_opacity = SliderOption(
+    "Crosshair Opacity",
+    80.0,
+    0.0,
+    100.0,
+    step=1.0,
+    is_integer=True,
+    description="Opacity of the hip-fire crosshair. 0 is invisible and 100 is fully solid.",
+)
+
+_pawn: UObject | None = None
+_pools: list[UObject] = []
+_bounds: dict[int, tuple[float, float]] = {}
+_recoil: dict[tuple[str, str], tuple[UObject, object]] = {}
+_kick_logged: set[str] = set()
+_kick_writes: list[tuple[UObject, str, object]] = []
+_recoil_weapon: UObject | None = None
+_zoom_reapplied = False
+_logged = False
+_was_zoomed = False
+# SetZoomState on the owning player. Reading ZoomState alone is not enough
+# once that byte is being replicated from the host.
+_local_zoomed = False
+_client_pin_logged = False
+
+# Same fields text mods edit on the weapon type. ZoomedRecoilAnimScale is only
+# the gun animation. The scope punch is WeaponKickUp/Down/Left/Right.
+_KICK_FIELDS = (
+    "WeaponKickUp",
+    "WeaponKickDown",
+    "WeaponKickLeft",
+    "WeaponKickRight",
+    "ZoomedRecoilAnimScale",
+    "RecoilAnimScale",
+    "bAlternativeKickEnabled",
+)
+
+
+def _enabled(option: BoolOption) -> bool:
+    try:
+        return bool(option.value)
+    except Exception:
+        return True
+
+
+def _local_pc() -> UObject | None:
+    try:
+        return get_pc(possibly_loading=True)
+    except TypeError:
+        try:
+            return get_pc()
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _is_local(pc: UObject | None) -> bool:
+    if pc is None:
+        return False
+    try:
+        if pc.IsLocalPlayerController():
+            return True
+    except Exception:
+        pass
+    return pc is _local_pc()
+
+
+def _is_net_client(pc: UObject) -> bool:
+    """NM_Client. The listen host and solo play are both authority for this pool."""
+    try:
+        return int(pc.WorldInfo.NetMode) == 3
+    except Exception:
+        return False
+
+
+def _zoomed(pc: UObject | None) -> bool:
+    if pc is None:
+        return False
+    try:
+        if int(pc.Pawn.Weapon.ZoomState) in _ZOOMED:
+            return True
+    except Exception:
+        pass
+    return _local_zoomed and _is_local(pc)
+
+
+def _is_object(value: object) -> bool:
+    try:
+        value.Class  # type: ignore[attr-defined]
+        value.Outer  # type: ignore[attr-defined]
+    except Exception:
+        return False
+    return True
+
+
+def _class_name(obj: object) -> str:
+    try:
+        return str(obj.Class.Name)  # type: ignore[attr-defined]
+    except Exception:
+        return ""
+
+
+def _key(obj: UObject) -> str:
+    try:
+        return obj._path_name()
+    except Exception:
+        try:
+            return str(obj.Name)
+        except Exception:
+            return str(id(obj))
+
+
+def _object_inside(value: object, depth: int = 0) -> UObject | None:
+    """First unreal object stored on a struct, preferring the Data field."""
+    if _is_object(value):
+        return value  # type: ignore[return-value]
+    if depth > 2:
+        return None
+    names: list[str] = []
+    try:
+        names = [name for name in dir(value) if not name.startswith("_")]
+    except Exception:
+        names = []
+    for name in ("Data", "Pool", "ResourcePool"):
+        if name not in names:
+            names.insert(0, name)
+    for name in names:
+        if name.startswith("_"):
+            continue
+        try:
+            child = getattr(value, name)
+        except Exception:
+            continue
+        if callable(child):
+            continue
+        found = _object_inside(child, depth + 1)
+        if found is not None:
+            return found
+    return None
+
+
+def _manager_of(pool: UObject) -> UObject | None:
+    obj: object = pool
+    for _ in range(6):
+        try:
+            outer = obj.Outer  # type: ignore[attr-defined]
+        except Exception:
+            return None
+        if outer is None or not _is_object(outer):
+            return None
+        if "Manager" in _class_name(outer):
+            return outer
+        obj = outer
+    try:
+        return pool.Outer
+    except Exception:
+        return None
+
+
+def _listed_pools(manager: UObject) -> list[UObject]:
+    names: list[str] = []
+    try:
+        names = [name for name in dir(manager) if not name.startswith("_")]
+    except Exception:
+        names = []
+    names.extend(("ResourcePools", "Pools", "AllResourcePools"))
+    found: list[UObject] = []
+    seen: set[str] = set()
+    for name in names:
+        try:
+            value = getattr(manager, name)
+            items = list(value)
+        except Exception:
+            continue
+        for item in items:
+            if not _is_object(item):
+                continue
+            key = _key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(item)
+    return found
+
+
+def _is_accuracy(pool: UObject) -> bool:
+    try:
+        definition = pool.Definition
+    except Exception:
+        return False
+    texts: list[str] = []
+    try:
+        texts.append(str(definition.Name))
+    except Exception:
+        pass
+    try:
+        texts.append(definition._path_name())
+    except Exception:
+        pass
+    if not texts:
+        try:
+            texts.append(str(definition))
+        except Exception:
+            return False
+    text = " ".join(texts)
+    return "Accuracy" in text and "OffHand" not in text
+
+
+def _bind(pc: UObject) -> list[UObject]:
+    global _pawn, _pools, _logged
+    try:
+        pawn = pc.Pawn
+    except Exception:
+        return []
+    if pawn is None:
+        _pawn = None
+        _pools = []
+        return []
+    if pawn is _pawn and _pools:
+        return _pools
+
+    _pawn = pawn
+    _pools = []
+    try:
+        health = pawn.HealthPool
+    except Exception:
+        health = None
+
+    health_pool = _object_inside(health) if health is not None else None
+    manager = _manager_of(health_pool) if health_pool is not None else None
+    candidates = _listed_pools(manager) if manager is not None else []
+    if not candidates and health_pool is not None:
+        try:
+            owner = health_pool.Outer
+        except Exception:
+            owner = None
+        if owner is not None:
+            for pool in unrealsdk.find_all("ResourcePool", exact=False):
+                try:
+                    if pool.Outer is owner and _is_object(pool):
+                        candidates.append(pool)
+                except Exception:
+                    continue
+
+    _pools = [pool for pool in candidates if _is_accuracy(pool)]
+    if _logged:
+        return _pools
+    _logged = True
+    if health is not None:
+        try:
+            fields = [name for name in dir(health) if not name.startswith("_")]
+        except Exception:
+            fields = []
+        unrealsdk.logging.info(f"{LOG} HealthPool fields: {fields}")
+    if manager is None:
+        unrealsdk.logging.info(f"{LOG} No resource manager on this character.")
+        return _pools
+    names = []
+    for pool in _pools:
+        try:
+            names.append(str(pool.Definition.Name))
+        except Exception:
+            names.append(_key(pool))
+    unrealsdk.logging.info(
+        f"{LOG} Holding {len(_pools)} accuracy pool(s) on {_key(manager)}: {names}",
+    )
+    return _pools
+
+
+def _hold_sway(pc: UObject) -> None:
+    if not _enabled(remove_sway):
+        return
+    for pool in _bind(pc):
+        pool_id = id(pool)
+        if pool_id not in _bounds:
+            try:
+                _bounds[pool_id] = (float(pool.MinValue), float(pool.MaxValue))
+            except Exception:
+                _bounds[pool_id] = (0.0, 0.0)
+        try:
+            # Write only when the game has changed the value. A write every
+            # frame keeps the resource system rebuilding the weapon.
+            if pool.MinValue != 0.0:
+                pool.MinValue = 0.0
+            if pool.MaxValue != 0.0:
+                pool.MaxValue = 0.0
+            if pool.CurrentValue != 0.0:
+                pool.CurrentValue = 0.0
+        except Exception:
+            continue
+
+
+def _release_sway() -> None:
+    for pool in _pools:
+        saved = _bounds.get(id(pool))
+        if saved is None:
+            continue
+        try:
+            pool.MinValue = saved[0]
+            pool.MaxValue = saved[1]
+        except Exception:
+            continue
+    _bounds.clear()
+
+
+def _recoil_targets(weapon: UObject) -> list[UObject]:
+    targets = [weapon]
+    for chain in (
+        ("DefinitionData", "WeaponTypeDefinition"),
+        ("DefinitionData", "FiringModeDefinition"),
+        ("Definition",),
+    ):
+        obj: object = weapon
+        ok = True
+        for name in chain:
+            try:
+                obj = getattr(obj, name)
+            except Exception:
+                ok = False
+                break
+        if ok and _is_object(obj):
+            targets.append(obj)  # type: ignore[arg-type]
+    return targets
+
+
+def _kick_field(name: str) -> bool:
+    if "Curve" in name or any(part in name for part in ("Time", "Delay", "Length")):
+        return False
+    if name == "WeaponKickSpeed":
+        return True
+    if "Speed" in name:
+        return False
+    return name in _KICK_FIELDS or name.startswith("WeaponKick") or name == "Recoil"
+
+
+def _cleared_value(name: str, current: object) -> object | None:
+    if isinstance(current, bool):
+        return False
+    if isinstance(current, (int, float)):
+        # Any kick that still gets through returns on the same frame.
+        if name == "WeaponKickSpeed":
+            return 100000.0
+        return 0.0
+    return None
+
+
+def _part_objects(weapon: UObject) -> list[UObject]:
+    parts: list[UObject] = []
+    try:
+        data = weapon.DefinitionData
+        names = [name for name in dir(data) if not name.startswith("_")]
+    except Exception:
+        return parts
+    seen: set[str] = set()
+    for name in names:
+        try:
+            value = getattr(data, name)
+        except Exception:
+            continue
+        if not _is_object(value):
+            continue
+        key = _key(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        parts.append(value)
+    return parts
+
+
+def _is_impulse_attribute(effect: object) -> bool:
+    try:
+        name = str(effect.AttributeToModify.Name)  # type: ignore[attr-defined]
+    except Exception:
+        return False
+    if "RecoilReduction" in name:
+        return False
+    return "AccuracyImpulse" in name or "WeaponKick" in name
+
+
+def _flatten_curve(target: UObject, name: str) -> str | None:
+    try:
+        curve = getattr(target, name)
+        points = list(curve.Points)
+    except Exception:
+        return None
+    if not points:
+        return None
+    token = (_key(target), name)
+    if token not in _recoil:
+        saved = []
+        for point in points:
+            saved.append(
+                (float(point.OutVal), float(point.ArriveTangent), float(point.LeaveTangent)),
+            )
+        _recoil[token] = (target, ("curve", saved))
+    for point in points:
+        point.OutVal = 0.0
+        point.ArriveTangent = 0.0
+        point.LeaveTangent = 0.0
+    try:
+        curve.Points = points
+        setattr(target, name, curve)
+    except Exception:
+        return None
+    return f"{name} ({len(points)} points)"
+
+
+def _restore_curve(target: UObject, name: str, saved: list[tuple[float, float, float]]) -> None:
+    try:
+        curve = getattr(target, name)
+        points = list(curve.Points)
+    except Exception:
+        return
+    for point, (out_val, arrive, leave) in zip(points, saved):
+        point.OutVal = out_val
+        point.ArriveTangent = arrive
+        point.LeaveTangent = leave
+    try:
+        curve.Points = points
+        setattr(target, name, curve)
+    except Exception:
+        return
+
+
+def _zero_impulse_effects(owner: UObject) -> list[str]:
+    notes: list[str] = []
+    for list_name in (
+        "WeaponAttributeEffects",
+        "ZoomWeaponAttributeEffects",
+        "ExternalAttributeEffects",
+        "ZoomExternalAttributeEffects",
+        "AttributeEffects",
+    ):
+        try:
+            effects = list(getattr(owner, list_name))
+        except Exception:
+            continue
+        changed = False
+        for index, effect in enumerate(effects):
+            if not _is_impulse_attribute(effect):
+                continue
+            try:
+                modifier = effect.BaseModifierValue
+                constant = float(modifier.BaseValueConstant)
+                scale = float(modifier.BaseValueScaleConstant)
+            except Exception:
+                continue
+            token = (_key(owner), f"{list_name}[{index}]")
+            if token not in _recoil:
+                _recoil[token] = (owner, ("effect", list_name, index, constant, scale))
+            modifier.BaseValueConstant = 0.0
+            modifier.BaseValueScaleConstant = 0.0
+            effect.BaseModifierValue = modifier
+            effects[index] = effect
+            changed = True
+            try:
+                attr_name = str(effect.AttributeToModify.Name)
+            except Exception:
+                attr_name = list_name
+            notes.append(f"{attr_name} {constant}")
+        if not changed:
+            continue
+        try:
+            setattr(owner, list_name, effects)
+        except Exception:
+            continue
+    return notes
+
+
+def _reapply_zoom(weapon: UObject) -> None:
+    """Zoom bonuses were copied when you aimed in. Apply the zeroed impulse again."""
+    global _zoom_reapplied
+    if _zoom_reapplied:
+        return
+    _zoom_reapplied = True
+    try:
+        weapon.RemoveAllZoomWeaponAttributeEffects()
+        weapon.ApplyAllZoomWeaponAttributeEffects()
+    except Exception:
+        return
+
+
+def _hold_recoil(pc: UObject) -> None:
+    if not _enabled(remove_recoil):
+        return
+    try:
+        weapon = pc.Pawn.Weapon
+    except Exception:
+        return
+    if weapon is None:
+        return
+    for target in _recoil_targets(weapon):
+        names = list(_KICK_FIELDS)
+        try:
+            names.extend(name for name in dir(target) if _kick_field(name))
+        except Exception:
+            pass
+        changed: list[str] = []
+        for name in dict.fromkeys(names):
+            if not _kick_field(name):
+                continue
+            try:
+                current = getattr(target, name)
+            except Exception:
+                continue
+            cleared = _cleared_value(name, current)
+            if cleared is None:
+                continue
+            token = (_key(target), name)
+            if token not in _recoil:
+                _recoil[token] = (target, current)
+            _kick_writes.append((target, name, cleared))
+            if current == cleared:
+                continue
+            try:
+                setattr(target, name, cleared)
+            except Exception:
+                continue
+            changed.append(f"{name} {current}")
+        try:
+            extra_names = [name for name in dir(target) if "Curve" in name and ("Recoil" in name or "Kick" in name)]
+        except Exception:
+            extra_names = ["RecoilAnimScaleCurve"]
+        for name in dict.fromkeys(extra_names):
+            note = _flatten_curve(target, name)
+            if note is not None:
+                changed.append(note)
+        target_key = _key(target)
+        if changed and target_key not in _kick_logged:
+            _kick_logged.add(target_key)
+            unrealsdk.logging.info(f"{LOG} Scoped kick cleared on {target_key}: {', '.join(changed)}")
+
+    impulse_notes: list[str] = []
+    for part in _part_objects(weapon):
+        impulse_notes.extend(_zero_impulse_effects(part))
+    if impulse_notes:
+        _reapply_zoom(weapon)
+        weapon_key = _key(weapon)
+        if weapon_key not in _kick_logged:
+            _kick_logged.add(weapon_key)
+            unrealsdk.logging.info(f"{LOG} Scoped impulse cleared: {', '.join(impulse_notes)}")
+
+
+def _maintain_recoil() -> None:
+    """Re-apply only the plain numbers. Curves and parts were set once."""
+    for target, name, cleared in _kick_writes:
+        try:
+            if getattr(target, name) != cleared:
+                setattr(target, name, cleared)
+        except Exception:
+            continue
+
+
+def _restore_recoil_now(_pc: UObject | None = None) -> None:
+    global _zoom_reapplied, _recoil_weapon
+    for (_key_name, name), (target, original) in list(_recoil.items()):
+        if isinstance(original, tuple) and original and original[0] == "curve":
+            _restore_curve(target, name, original[1])
+            continue
+        if isinstance(original, tuple) and original and original[0] == "effect":
+            _list_name, index, constant, scale = original[1], original[2], original[3], original[4]
+            try:
+                effects = list(getattr(target, _list_name))
+                effect = effects[index]
+                modifier = effect.BaseModifierValue
+                modifier.BaseValueConstant = constant
+                modifier.BaseValueScaleConstant = scale
+                effect.BaseModifierValue = modifier
+                effects[index] = effect
+                setattr(target, _list_name, effects)
+            except Exception:
+                continue
+            continue
+        try:
+            setattr(target, name, original)
+        except Exception:
+            continue
+    _recoil.clear()
+    _kick_writes.clear()
+    _recoil_weapon = None
+    _zoom_reapplied = False
+
+
+def _copy_rotation(destination: object, source: object) -> None:
+    destination.Pitch = source.Pitch  # type: ignore[attr-defined]
+    destination.Yaw = source.Yaw  # type: ignore[attr-defined]
+    destination.Roll = source.Roll  # type: ignore[attr-defined]
+
+
+def _pin_pov(camera: UObject, holder_name: str, control: object) -> None:
+    """Write the aim back onto a camera struct. The SDK copies structs by value."""
+    holder = getattr(camera, holder_name)
+    pov = holder.POV
+    _copy_rotation(pov.Rotation, control)
+    holder.POV = pov
+    setattr(camera, holder_name, holder)
+
+
+def _pin_client_view(pc: UObject | None) -> None:
+    """
+    Accuracy pools are simulated on the host and replicated down. Writing
+    CurrentValue on a joined client gets replaced, so the scope starts drifting
+    again. The rendered view is local: pin it to the control rotation after the
+    game has added that drift. Players who did not install the mod have no copy
+    of this code, and the host's copy cannot reach their camera.
+    """
+    global _client_pin_logged
+    if pc is None or not _enabled(remove_sway) or not _is_net_client(pc):
+        return
+    if not _is_local(pc) or not _zoomed(pc):
+        return
+    try:
+        control = pc.Rotation
+        camera = pc.PlayerCamera
+    except Exception:
+        return
+    if control is None or camera is None:
+        return
+    wrote = False
+    for name in ("ViewTarget", "CameraCache"):
+        try:
+            _pin_pov(camera, name, control)
+            wrote = True
+        except Exception:
+            continue
+    if not wrote or _client_pin_logged:
+        return
+    _client_pin_logged = True
+    unrealsdk.logging.info(
+        f"{LOG} Joined session: scoped view is pinned on this client. "
+        "Each player needs the mod; the host cannot pin someone else's camera.",
+    )
+
+
+def _apply(pc: UObject | None) -> None:
+    global _was_zoomed, _recoil_weapon
+    zoomed = _zoomed(pc)
+    if not zoomed:
+        if _was_zoomed:
+            _release_sway()
+            _restore_recoil_now(pc)
+        _was_zoomed = False
+        return
+    _was_zoomed = True
+    _hold_sway(pc)  # type: ignore[arg-type]
+    if not _enabled(remove_recoil):
+        if _recoil_weapon is not None:
+            _restore_recoil_now(pc)
+        return
+    try:
+        weapon = pc.Pawn.Weapon  # type: ignore[union-attr]
+    except Exception:
+        weapon = None
+    if weapon is None:
+        return
+    # dir() and part rewrites are once per equipped gun, not once per frame.
+    if weapon is not _recoil_weapon:
+        _kick_writes.clear()
+        _hold_recoil(pc)  # type: ignore[arg-type]
+        _recoil_weapon = weapon
+        return
+    _maintain_recoil()
+
+
+@hook("Engine.PlayerController:PlayerCalcView", Type.PRE)
+def on_calc_view(
+    caller: UObject,
+    _args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> None:
+    _apply(caller)
+
+
+@hook("Engine.PlayerController:PlayerCalcView", Type.POST)
+def on_calc_view_post(
+    caller: UObject,
+    args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> None:
+    """Drop sway that PlayerCalcView already wrote, before the camera caches it."""
+    if caller is None or not _is_net_client(caller) or not _zoomed(caller):
+        return
+    if not _enabled(remove_sway):
+        return
+    try:
+        control = caller.Rotation
+    except Exception:
+        return
+    for name in ("CameraRotation", "out_CamRot"):
+        try:
+            rotation = getattr(args, name)
+        except Exception:
+            continue
+        try:
+            _copy_rotation(rotation, control)
+            setattr(args, name, rotation)
+        except Exception:
+            continue
+        return
+
+
+@hook("Engine.Camera:UpdateCamera", Type.POST)
+def on_camera_update(
+    caller: UObject,
+    _args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> None:
+    try:
+        _pin_client_view(getattr(caller, "PCOwner", None))
+    except Exception:
+        return
+
+
+@hook("WillowGame.WillowWeapon:SetZoomState", Type.POST)
+def on_set_zoom_state(
+    caller: UObject,
+    args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> None:
+    global _local_zoomed
+    try:
+        pawn = caller.Instigator
+    except Exception:
+        return
+    local = _local_pc()
+    if local is None or getattr(local, "Pawn", None) is not pawn:
+        return
+    try:
+        state = int(args.NewZoomState)
+    except Exception:
+        try:
+            state = int(caller.ZoomState)
+        except Exception:
+            return
+    _local_zoomed = state in _ZOOMED
+
+
+@hook("WillowGame.WillowPlayerController:PlayerTick", Type.POST)
+def on_player_tick(
+    caller: UObject,
+    _args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> None:
+    _apply(caller)
+    try:
+        _pin_client_view(caller)
+    except Exception:
+        return
+
+
+def _show_crosshair(pc: UObject | None) -> bool:
+    if not _enabled(constant_crosshair):
+        return False
+    try:
+        if float(crosshair_opacity.value) <= 0.0:
+            return False
+    except Exception:
+        return False
+    if pc is None or getattr(pc, "Pawn", None) is None:
+        return False
+    if _zoomed(pc):
+        return False
+    try:
+        if pc.WorldInfo.Pauser is not None:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _draw_crosshair(canvas: UObject) -> None:
+    try:
+        opacity = float(crosshair_opacity.value)
+    except Exception:
+        opacity = 80.0
+    alpha = int(max(0.0, min(100.0, opacity)) / 100.0 * 255.0)
+    if alpha <= 0:
+        return
+    cx = float(canvas.SizeX) * 0.5
+    cy = float(canvas.SizeY) * 0.5
+    gap = 6.0
+    arm = 14.0
+    color = unrealsdk.make_struct("Color", R=255, G=255, B=255, A=alpha)
+    segments = (
+        (cx - gap - arm, cy, cx - gap, cy),
+        (cx + gap, cy, cx + gap + arm, cy),
+        (cx, cy - gap - arm, cx, cy - gap),
+        (cx, cy + gap, cx, cy + gap + arm),
+    )
+    draw_line = getattr(canvas, "Draw2DLine", None)
+    if not callable(draw_line):
+        return
+    for x1, y1, x2, y2 in segments:
+        draw_line(x1, y1, x2, y2, color)
+
+
+@hook("WillowGame.WillowGameViewportClient:PostRender", Type.POST)
+def on_crosshair_post_render(
+    _caller: UObject,
+    args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> None:
+    try:
+        pc = get_pc(possibly_loading=True)
+    except TypeError:
+        pc = get_pc()
+    except Exception:
+        return
+    if not _show_crosshair(pc):
+        return
+    canvas = getattr(args, "Canvas", None)
+    if canvas is None:
+        return
+    try:
+        _draw_crosshair(canvas)
+    except Exception as ex:
+        unrealsdk.logging.warning(f"{LOG} Crosshair draw failed: {ex!r}")
+
+
+def on_enable() -> None:
+    global _logged, _pawn, _pools, _was_zoomed, _zoom_reapplied, _recoil_weapon
+    global _local_zoomed, _client_pin_logged
+    _logged = False
+    _pawn = None
+    _pools = []
+    _bounds.clear()
+    _recoil.clear()
+    _kick_writes.clear()
+    _kick_logged.clear()
+    _recoil_weapon = None
+    _zoom_reapplied = False
+    _was_zoomed = False
+    _local_zoomed = False
+    _client_pin_logged = False
+    unrealsdk.logging.info(f"{LOG} Enabled.")
+
+
+def on_disable() -> None:
+    global _pawn, _pools, _was_zoomed, _local_zoomed
+    _release_sway()
+    _restore_recoil_now()
+    _pawn = None
+    _pools = []
+    _was_zoomed = False
+    _local_zoomed = False
+    unrealsdk.logging.info(f"{LOG} Disabled.")
+
+
+mod = build_mod()
