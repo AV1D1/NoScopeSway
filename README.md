@@ -1,4 +1,4 @@
-# No Scope Sway
+# RemoveScopeSway
 
 Optional aim-down-sights sway and drift removal, optional scoped recoil removal, and a fixed hip-fire crosshair. CoD4 Promod sniper style.
 
@@ -10,7 +10,7 @@ Requires the [Willow2 Python SDK](https://github.com/bl-sdk/willow2-mod-manager)
 
 1. Download `NoScopeSway.sdkmod` from the [latest release](https://github.com/AV1D1/NoScopeSway/releases/latest).
 2. Put it in the game's `sdk_mods` folder.
-3. Enable **No Scope Sway** in the mod menu.
+3. Enable **RemoveScopeSway** in the mod menu.
 
 ## Options
 

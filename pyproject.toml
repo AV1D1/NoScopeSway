@@ -1,5 +1,5 @@
 [project]
-name = "No Scope Sway"
+name = "RemoveScopeSway"
 version = "4.8"
 authors = [{ name = "AV1D1" }]
 description = """\
@@ -8,6 +8,6 @@ In co-op, each player who wants a steady scope needs this installed, including p
 """
 
 [tool.sdkmod]
-name = "No Scope Sway"
+name = "RemoveScopeSway"
 coop_support = "ClientSide"
 supported_games = ["BL2", "TPS", "AoDK"]

@@ -1,5 +1,5 @@
 """
-No Scope Sway
+RemoveScopeSway
 
 The pawn's HealthPool is a struct. Its Data field is the live health
 resource, and that resource's owner is the only manager this mod edits.
@@ -12,7 +12,7 @@ from mods_base import BoolOption, SliderOption, build_mod, get_pc, hook
 from unrealsdk.hooks import Type
 from unrealsdk.unreal import BoundFunction, UObject, WrappedStruct
 
-LOG = "[No Scope Sway]"
+LOG = "[RemoveScopeSway]"
 _ZOOMED = (1, 2)
 
 remove_sway = BoolOption(
