@@ -8,7 +8,7 @@ Requires the [Willow2 Python SDK](https://github.com/bl-sdk/willow2-mod-manager)
 
 ## Install
 
-1. Download `NoScopeSway.sdkmod` from the [latest release](https://github.com/AV1D1/NoScopeSway/releases/latest).
+1. Download `RemoveScopeSway.sdkmod` from the [latest release](https://github.com/AV1D1/NoScopeSway/releases/latest).
 2. Put it in the game's `sdk_mods` folder.
 3. Enable **RemoveScopeSway** in the mod menu.
 
