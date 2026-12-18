@@ -17,6 +17,7 @@ Requires the [Willow2 Python SDK](https://github.com/bl-sdk/willow2-mod-manager)
 - **Remove Sway And Drift** — while aiming down sights, hold your accuracy pool at zero.
 - **Remove Scoped Recoil** — while aiming down sights, weapon kick and zoomed recoil scale are zero.
 - **Constant Crosshair** — draw a fixed center crosshair while you are not aiming down sights.
+- **100% Accuracy** — set equipped weapon spread to zero and hold the accuracy pool at zero for 100% accuracy on every shot.
 - **Crosshair Opacity** — 0 is invisible and 100 is fully solid.
 
 ## Credits

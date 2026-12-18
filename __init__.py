@@ -30,6 +30,11 @@ constant_crosshair = BoolOption(
     True,
     description="Draw a fixed center crosshair while you are not aiming down sights.",
 )
+perfect_accuracy = BoolOption(
+    "100% Accuracy",
+    False,
+    description="Set equipped weapon spread to zero and hold the accuracy pool at zero for 100% accuracy on every shot.",
+)
 crosshair_opacity = SliderOption(
     "Crosshair Opacity",
     80.0,
@@ -43,6 +48,8 @@ crosshair_opacity = SliderOption(
 _pawn: UObject | None = None
 _pools: list[UObject] = []
 _bounds: dict[int, tuple[float, float]] = {}
+_spreads: dict[str, tuple[UObject, float]] = {}
+_spread_logged: set[str] = set()
 _recoil: dict[tuple[str, str], tuple[UObject, object]] = {}
 _kick_logged: set[str] = set()
 _kick_writes: list[tuple[UObject, str, object]] = []
@@ -68,11 +75,11 @@ _KICK_FIELDS = (
 )
 
 
-def _enabled(option: BoolOption) -> bool:
+def _enabled(option: BoolOption, default: bool = True) -> bool:
     try:
         return bool(option.value)
     except Exception:
-        return True
+        return default
 
 
 def _local_pc() -> UObject | None:
@@ -300,9 +307,7 @@ def _bind(pc: UObject) -> list[UObject]:
     return _pools
 
 
-def _hold_sway(pc: UObject) -> None:
-    if not _enabled(remove_sway):
-        return
+def _hold_accuracy_pool(pc: UObject) -> None:
     for pool in _bind(pc):
         pool_id = id(pool)
         if pool_id not in _bounds:
@@ -321,6 +326,44 @@ def _hold_sway(pc: UObject) -> None:
                 pool.CurrentValue = 0.0
         except Exception:
             continue
+
+
+def _hold_sway(pc: UObject) -> None:
+    if not _enabled(remove_sway):
+        return
+    _hold_accuracy_pool(pc)
+
+
+def _hold_weapon_spread(weapon: UObject | None) -> None:
+    if weapon is None:
+        return
+    try:
+        current = weapon.Spread
+    except Exception:
+        return
+    if not isinstance(current, (int, float)):
+        return
+    token = _key(weapon)
+    if token not in _spreads:
+        _spreads[token] = (weapon, float(current))
+    if current == 0.0:
+        return
+    try:
+        weapon.Spread = 0.0
+    except Exception:
+        return
+    if token not in _spread_logged:
+        _spread_logged.add(token)
+        unrealsdk.logging.info(f"{LOG} 100% Accuracy zeroed Spread ({current}) on {token}")
+
+
+def _restore_spreads() -> None:
+    for weapon, original in list(_spreads.values()):
+        try:
+            weapon.Spread = original
+        except Exception:
+            continue
+    _spreads.clear()
 
 
 def _release_sway() -> None:
@@ -668,14 +711,27 @@ def _pin_client_view(pc: UObject | None) -> None:
 def _apply(pc: UObject | None) -> None:
     global _was_zoomed, _recoil_weapon
     zoomed = _zoomed(pc)
+    accuracy_on = _enabled(perfect_accuracy, False)
+    if pc is not None and (accuracy_on or (zoomed and _enabled(remove_sway))):
+        _hold_accuracy_pool(pc)
+    elif _bounds:
+        _release_sway()
+
+    if accuracy_on and pc is not None:
+        try:
+            weapon = pc.Pawn.Weapon  # type: ignore[union-attr]
+        except Exception:
+            weapon = None
+        _hold_weapon_spread(weapon)
+    elif _spreads:
+        _restore_spreads()
+
     if not zoomed:
         if _was_zoomed:
-            _release_sway()
             _restore_recoil_now(pc)
         _was_zoomed = False
         return
     _was_zoomed = True
-    _hold_sway(pc)  # type: ignore[arg-type]
     if not _enabled(remove_recoil):
         if _recoil_weapon is not None:
             _restore_recoil_now(pc)
@@ -772,6 +828,55 @@ def on_set_zoom_state(
     _local_zoomed = state in _ZOOMED
 
 
+def _is_local_weapon(weapon: UObject) -> UObject | None:
+    local = _local_pc()
+    if local is None:
+        return None
+    try:
+        pawn = local.Pawn
+    except Exception:
+        return None
+    if pawn is None:
+        return None
+    try:
+        if getattr(weapon, "Instigator", None) is pawn or getattr(pawn, "Weapon", None) is weapon:
+            return local
+    except Exception:
+        return None
+    return None
+
+
+@hook("WillowGame.WillowWeapon:BeginFire", Type.PRE)
+def on_begin_fire(
+    caller: UObject,
+    _args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> None:
+    if not _enabled(perfect_accuracy, False):
+        return
+    local = _is_local_weapon(caller)
+    if local is None:
+        return
+    _hold_accuracy_pool(local)
+    _hold_weapon_spread(caller)
+
+
+@hook("WillowGame.WillowWeapon:ApplyAllZoomWeaponAttributeEffects", Type.POST)
+@hook("WillowGame.WillowWeapon:RemoveAllZoomWeaponAttributeEffects", Type.POST)
+def on_zoom_attribute_effects(
+    caller: UObject,
+    _args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> None:
+    if not _enabled(perfect_accuracy, False):
+        return
+    if _is_local_weapon(caller) is None:
+        return
+    _hold_weapon_spread(caller)
+
+
 @hook("WillowGame.WillowPlayerController:PlayerTick", Type.POST)
 def on_player_tick(
     caller: UObject,
@@ -786,6 +891,75 @@ def on_player_tick(
         return
 
 
+def _flag(obj: object, name: str) -> bool:
+    try:
+        return bool(getattr(obj, name))
+    except Exception:
+        return False
+
+
+def _call_bool(obj: object, name: str) -> bool:
+    try:
+        return bool(getattr(obj, name)())
+    except Exception:
+        return False
+
+
+def _hud_visible(pc: UObject) -> bool:
+    try:
+        if pc.WorldInfo.Pauser is not None:
+            return False
+    except Exception:
+        pass
+    try:
+        pawn = pc.Pawn
+    except Exception:
+        pawn = None
+    if pawn is None:
+        return False
+    if (
+        _flag(pc, "bCinematicMode")
+        or _flag(pc, "bStatusMenuOpen")
+        or _flag(pc, "bViewingThirdPersonMenu")
+        or _flag(pc, "bUsingVendingMachine")
+        or _flag(pc, "bStopgapBlockForDeferredMovies")
+        or _flag(pawn, "bViewingStatusMenu")
+        or _call_bool(pc, "IsPauseMenuOpen")
+    ):
+        return False
+    try:
+        hud = pc.myHUD
+    except Exception:
+        hud = None
+    if hud is not None:
+        if not _flag(hud, "bShowHUD"):
+            return False
+        try:
+            if hud.HUDMovie is None:
+                return False
+        except Exception:
+            pass
+    else:
+        try:
+            if pc.GetHUDMovie() is None:
+                return False
+        except Exception:
+            pass
+    try:
+        ui = pc.GFxUIManager
+    except Exception:
+        ui = None
+    if ui is not None:
+        if _call_bool(ui, "IsBlockingMoviePlaying"):
+            return False
+        try:
+            if int(ui.ModalGameMenuCount()) > 0:
+                return False
+        except Exception:
+            pass
+    return True
+
+
 def _show_crosshair(pc: UObject | None) -> bool:
     if not _enabled(constant_crosshair):
         return False
@@ -794,16 +968,9 @@ def _show_crosshair(pc: UObject | None) -> bool:
             return False
     except Exception:
         return False
-    if pc is None or getattr(pc, "Pawn", None) is None:
+    if pc is None or _zoomed(pc):
         return False
-    if _zoomed(pc):
-        return False
-    try:
-        if pc.WorldInfo.Pauser is not None:
-            return False
-    except Exception:
-        pass
-    return True
+    return _hud_visible(pc)
 
 
 def _draw_crosshair(canvas: UObject) -> None:
@@ -814,8 +981,8 @@ def _draw_crosshair(canvas: UObject) -> None:
     alpha = int(max(0.0, min(100.0, opacity)) / 100.0 * 255.0)
     if alpha <= 0:
         return
-    cx = float(canvas.SizeX) * 0.5
-    cy = float(canvas.SizeY) * 0.5
+    cx = float(canvas.SizeX) * 0.5 + 2.0
+    cy = float(canvas.SizeY) * 0.5 + 1.0
     gap = 6.0
     arm = 14.0
     color = unrealsdk.make_struct("Color", R=255, G=255, B=255, A=alpha)
@@ -863,6 +1030,8 @@ def on_enable() -> None:
     _pawn = None
     _pools = []
     _bounds.clear()
+    _spreads.clear()
+    _spread_logged.clear()
     _recoil.clear()
     _kick_writes.clear()
     _kick_logged.clear()
@@ -877,6 +1046,7 @@ def on_enable() -> None:
 def on_disable() -> None:
     global _pawn, _pools, _was_zoomed, _local_zoomed
     _release_sway()
+    _restore_spreads()
     _restore_recoil_now()
     _pawn = None
     _pools = []
