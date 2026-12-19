@@ -1,13 +1,13 @@
 [project]
 name = "RemoveScopeSway"
-version = "4.8.1"
+version = "4.8.2"
 authors = [{ name = "AV1D1" }]
 description = """\
-Optional ADS sway/drift removal and optional scoped recoil removal, CoD4 Promod sniper style.
+Remove Scope Sway: optional ADS sway/drift removal and optional scoped recoil removal, CoD4 Promod sniper style.
 In co-op, each player who wants a steady scope needs this installed, including people who joined.
 """
 
 [tool.sdkmod]
-name = "RemoveScopeSway"
+name = "Remove Scope Sway"
 coop_support = "ClientSide"
 supported_games = ["BL2", "TPS", "AoDK"]

@@ -1,5 +1,5 @@
 """
-RemoveScopeSway
+Remove Scope Sway
 
 The pawn's HealthPool is a struct. Its Data field is the live health
 resource, and that resource's owner is the only manager this mod edits.
@@ -8,11 +8,19 @@ resource, and that resource's owner is the only manager this mod edits.
 from __future__ import annotations
 
 import unrealsdk
-from mods_base import BoolOption, SliderOption, build_mod, get_pc, hook
-from unrealsdk.hooks import Type
+from mods_base import (
+    BoolOption,
+    NestedOption,
+    SliderOption,
+    SpinnerOption,
+    build_mod,
+    get_pc,
+    hook,
+)
+from unrealsdk.hooks import Block, Type, prevent_hooking_direct_calls
 from unrealsdk.unreal import BoundFunction, UObject, WeakPointer, WrappedStruct
 
-LOG = "[RemoveScopeSway]"
+LOG = "[Remove Scope Sway]"
 _ZOOMED = (1, 2)
 
 remove_sway = BoolOption(
@@ -33,8 +41,57 @@ constant_crosshair = BoolOption(
 perfect_accuracy = BoolOption(
     "100% Accuracy",
     False,
-    description="Set equipped weapon spread to zero and hold the accuracy pool at zero for 100% accuracy on every shot.",
+    description="Set equipped weapon spread to zero and hold the accuracy pool at zero for 100% accuracy. Use 100% Accuracy Weapon Types to choose which guns this applies to.",
 )
+_ON_OFF = ["On", "Off"]
+
+
+def _accuracy_type_spinner(name: str, weapon_label: str) -> SpinnerOption:
+    return SpinnerOption(
+        name,
+        "On",
+        _ON_OFF,
+        wrap_enabled=True,
+        description=(
+            f"On: 100% Accuracy applies to {weapon_label}. "
+            f"Off: {weapon_label} keep their normal spread and accuracy."
+        ),
+    )
+
+
+accuracy_snipers = _accuracy_type_spinner("Snipers", "sniper rifles")
+accuracy_assault = _accuracy_type_spinner("Assault Rifle", "assault rifles")
+accuracy_smg = _accuracy_type_spinner("SMG", "SMGs")
+accuracy_pistols = _accuracy_type_spinner("Pistols", "pistols")
+accuracy_shotguns = _accuracy_type_spinner("Shotguns", "shotguns")
+accuracy_launchers = _accuracy_type_spinner("Rocket Launchers", "rocket launchers")
+accuracy_weapon_types = NestedOption(
+    "100% Accuracy Weapon Types",
+    [
+        accuracy_snipers,
+        accuracy_assault,
+        accuracy_smg,
+        accuracy_pistols,
+        accuracy_shotguns,
+        accuracy_launchers,
+    ],
+    display_name="» 100% Accuracy Weapon Types",
+    description="Choose which weapon types the 100% Accuracy override applies to. This row is unavailable while 100% Accuracy is off.",
+)
+_WEAPON_TYPES_CAPTION = "» 100% Accuracy Weapon Types"
+_weapon_types_list: WeakPointer = WeakPointer()
+_weapon_types_event_id: int | None = None
+_last_accuracy_menu_on: bool | None = None
+_pending_accuracy_on: bool | None = None
+_weapon_types_refresh_pending = False
+_ACCURACY_TYPE_OPTIONS: dict[str, SpinnerOption] = {
+    "sniper": accuracy_snipers,
+    "assault": accuracy_assault,
+    "smg": accuracy_smg,
+    "pistol": accuracy_pistols,
+    "shotgun": accuracy_shotguns,
+    "launcher": accuracy_launchers,
+}
 crosshair_opacity = SliderOption(
     "Crosshair Opacity",
     80.0,
@@ -80,6 +137,78 @@ def _enabled(option: BoolOption, default: bool = True) -> bool:
         return bool(option.value)
     except Exception:
         return default
+
+
+def _spinner_on(option: SpinnerOption, default: bool = True) -> bool:
+    try:
+        return str(option.value) == "On"
+    except Exception:
+        return default
+
+
+def _equipped_weapon(pc: UObject | None) -> UObject | None:
+    if pc is None:
+        return None
+    try:
+        weapon = pc.Pawn.Weapon
+    except Exception:
+        return None
+    return weapon if weapon is not None else None
+
+
+def _weapon_type_text(weapon: UObject) -> str:
+    parts: list[str] = []
+    try:
+        weapon_type = weapon.DefinitionData.WeaponTypeDefinition
+    except Exception:
+        weapon_type = None
+    if weapon_type is not None:
+        for getter in (
+            lambda: weapon_type._path_name(),
+            lambda: str(weapon_type.Name),
+            lambda: str(weapon_type),
+            lambda: str(weapon_type.WeaponType),
+        ):
+            try:
+                parts.append(str(getter()))
+            except Exception:
+                continue
+    try:
+        parts.append(str(weapon.Class.Name))
+    except Exception:
+        pass
+    return " ".join(parts)
+
+
+def _weapon_type_key(weapon: UObject | None) -> str | None:
+    if weapon is None:
+        return None
+    text = _weapon_type_text(weapon)
+    if not text:
+        return None
+    if "Sniper" in text:
+        return "sniper"
+    if "Shotgun" in text:
+        return "shotgun"
+    if "Launcher" in text or "Rocket" in text:
+        return "launcher"
+    if "AssaultRifle" in text or "Assault" in text:
+        return "assault"
+    if "SMG" in text or "SubMachine" in text:
+        return "smg"
+    if "Pistol" in text:
+        return "pistol"
+    return None
+
+
+def _accuracy_override_for(weapon: UObject | None) -> bool:
+    if not _enabled(perfect_accuracy, False):
+        return False
+    key = _weapon_type_key(weapon)
+    option = _ACCURACY_TYPE_OPTIONS.get(key) if key is not None else None
+    if option is None:
+        return False
+    return _spinner_on(option)
 
 
 def _local_pc() -> UObject | None:
@@ -726,17 +855,14 @@ def _pin_client_view(pc: UObject | None) -> None:
 def _apply(pc: UObject | None) -> None:
     global _was_zoomed, _recoil_weapon
     zoomed = _zoomed(pc)
-    accuracy_on = _enabled(perfect_accuracy, False)
+    weapon = _equipped_weapon(pc)
+    accuracy_on = _accuracy_override_for(weapon)
     if pc is not None and (accuracy_on or (zoomed and _enabled(remove_sway))):
         _hold_accuracy_pool(pc)
     elif _bounds:
         _release_sway()
 
-    if accuracy_on and pc is not None:
-        try:
-            weapon = pc.Pawn.Weapon  # type: ignore[union-attr]
-        except Exception:
-            weapon = None
+    if accuracy_on:
         _hold_weapon_spread(weapon)
     elif _spreads:
         _restore_spreads()
@@ -868,7 +994,7 @@ def on_begin_fire(
     _ret: object,
     _func: BoundFunction,
 ) -> None:
-    if not _enabled(perfect_accuracy, False):
+    if not _accuracy_override_for(caller):
         return
     local = _is_local_weapon(caller)
     if local is None:
@@ -885,7 +1011,7 @@ def on_zoom_attribute_effects(
     _ret: object,
     _func: BoundFunction,
 ) -> None:
-    if not _enabled(perfect_accuracy, False):
+    if not _accuracy_override_for(caller):
         return
     if _is_local_weapon(caller) is None:
         return
@@ -1058,8 +1184,162 @@ def on_enable() -> None:
     unrealsdk.logging.info(f"{LOG} Enabled.")
 
 
+def _weapon_types_caption(caption: object) -> bool:
+    try:
+        return str(caption).strip() == _WEAPON_TYPES_CAPTION
+    except Exception:
+        return False
+
+
+def _accuracy_on_for_menu() -> bool:
+    if _pending_accuracy_on is not None:
+        return _pending_accuracy_on
+    return _enabled(perfect_accuracy, False)
+
+
+def _refresh_weapon_types_row() -> None:
+    the_list = _weapon_types_list()
+    if the_list is None:
+        return
+    selected = None
+    try:
+        selected = int(the_list.GetSelectedIndex())
+    except Exception:
+        selected = None
+    try:
+        the_list.Refresh()
+    except Exception as ex:
+        unrealsdk.logging.warning(f"{LOG} Could not refresh the weapon types menu row: {ex!r}")
+        return
+    if selected is None:
+        return
+    try:
+        the_list.SetSelectedIndex(selected)
+    except Exception:
+        return
+
+
+def _request_weapon_types_refresh() -> None:
+    """Queue a redraw for after the spinner finishes changing."""
+    global _weapon_types_refresh_pending
+    _weapon_types_refresh_pending = True
+
+
+def _sync_weapon_types_row(accuracy_on: bool) -> None:
+    """Redraw the weapon types row to match the current 100% Accuracy state."""
+    global _pending_accuracy_on
+    if _last_accuracy_menu_on is not None and accuracy_on == _last_accuracy_menu_on:
+        return
+    _pending_accuracy_on = accuracy_on
+    try:
+        _refresh_weapon_types_row()
+    finally:
+        _pending_accuracy_on = None
+
+
+def _on_accuracy_changed(_option: BoolOption, _now_enabled: bool) -> None:
+    # Refreshing here rebuilds the list while the spinner click is still in
+    # progress, so the first press often fails to stick.
+    _request_weapon_types_refresh()
+
+
+@hook("WillowGame.WillowScrollingList:AddListItem", Type.PRE)
+def on_add_list_item(
+    caller: UObject,
+    args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> type[Block] | None:
+    global _weapon_types_list, _weapon_types_event_id, _last_accuracy_menu_on
+    try:
+        caption = args.Caption
+    except Exception:
+        return None
+    if not _weapon_types_caption(caption):
+        return None
+    try:
+        event_id = int(args.EventID)
+    except Exception:
+        return None
+    _weapon_types_list = WeakPointer(caller)
+    _weapon_types_event_id = event_id
+    _last_accuracy_menu_on = _accuracy_on_for_menu()
+    if _last_accuracy_menu_on:
+        return None
+    b_new = False
+    try:
+        b_new = bool(args.bNew)
+    except Exception:
+        pass
+    try:
+        with prevent_hooking_direct_calls():
+            caller.AddListItem(event_id, str(caption), True, b_new)
+    except Exception as ex:
+        unrealsdk.logging.warning(f"{LOG} Could not gray out the weapon types menu row: {ex!r}")
+        return None
+    return Block
+
+
+@hook(
+    "WillowGame.WillowScrollingListDataProviderKeyboardMouseOptions:HandleClick",
+    Type.PRE,
+)
+def on_options_click(
+    _caller: UObject,
+    args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> tuple[type[Block], bool] | None:
+    if _accuracy_on_for_menu():
+        return None
+    try:
+        event_id = int(args.EventID)
+        the_list = args.TheList
+    except Exception:
+        return None
+    if _weapon_types_event_id is None or event_id != _weapon_types_event_id:
+        return None
+    if the_list is not _weapon_types_list():
+        return None
+    return Block, True
+
+
+@hook(
+    "WillowGame.WillowScrollingListDataProviderOptionsBase:HandleSpinnerChange",
+    Type.POST_UNCONDITIONAL,
+)
+def on_options_spinner_change(
+    _caller: UObject,
+    _args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> None:
+    # The mod menu blocks HandleSpinnerChange, so a normal POST hook never runs.
+    # Defer the redraw until the next options tick so the spinner can finish.
+    if _last_accuracy_menu_on is None:
+        return
+    if _enabled(perfect_accuracy, False) == _last_accuracy_menu_on:
+        return
+    _request_weapon_types_refresh()
+
+
+@hook("WillowGame.OptionsGFxMovie:OnTick", Type.POST)
+def on_options_tick(
+    _caller: UObject,
+    _args: WrappedStruct,
+    _ret: object,
+    _func: BoundFunction,
+) -> None:
+    global _weapon_types_refresh_pending
+    if not _weapon_types_refresh_pending:
+        return
+    _weapon_types_refresh_pending = False
+    _sync_weapon_types_row(_enabled(perfect_accuracy, False))
+
+
 def on_disable() -> None:
-    global _pawn, _pools, _was_zoomed, _local_zoomed
+    global _pawn, _pools, _was_zoomed, _local_zoomed, _weapon_types_refresh_pending
+    _weapon_types_refresh_pending = False
     _release_sway()
     _restore_spreads()
     _restore_recoil_now()
@@ -1070,4 +1350,15 @@ def on_disable() -> None:
     unrealsdk.logging.info(f"{LOG} Disabled.")
 
 
-mod = build_mod()
+perfect_accuracy.on_change_anytime = _on_accuracy_changed
+
+mod = build_mod(
+    options=[
+        constant_crosshair,
+        crosshair_opacity,
+        perfect_accuracy,
+        accuracy_weapon_types,
+        remove_recoil,
+        remove_sway,
+    ],
+)
