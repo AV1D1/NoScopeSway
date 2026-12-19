@@ -29,7 +29,7 @@ Requires the [Willow2 Python SDK](https://github.com/bl-sdk/willow2-mod-manager)
 - Improved the mod name in the mod menu (`RemoveScopeSway` > `Remove Scope Sway`)
 
 ### v4.8.1
-- Fixed a bug where turning off `100% Accuracy` or disabling the mod mid-play could crash the game
+- Fixed a bug where toggling `100% Accuracy` off in the mod menu mid-play caused the game to crash
 
 ### v4.8
 - Changed the mod name to RemoveScopeSway instead of NoScopeSway
