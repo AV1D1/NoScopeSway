@@ -1,6 +1,6 @@
 [project]
 name = "RemoveScopeSway"
-version = "4.8"
+version = "4.8.1"
 authors = [{ name = "AV1D1" }]
 description = """\
 Optional ADS sway/drift removal and optional scoped recoil removal, CoD4 Promod sniper style.
