@@ -10,7 +10,7 @@ from __future__ import annotations
 import unrealsdk
 from mods_base import BoolOption, SliderOption, build_mod, get_pc, hook
 from unrealsdk.hooks import Type
-from unrealsdk.unreal import BoundFunction, UObject, WrappedStruct
+from unrealsdk.unreal import BoundFunction, UObject, WeakPointer, WrappedStruct
 
 LOG = "[RemoveScopeSway]"
 _ZOOMED = (1, 2)
@@ -45,15 +45,15 @@ crosshair_opacity = SliderOption(
     description="Opacity of the hip-fire crosshair. 0 is invisible and 100 is fully solid.",
 )
 
-_pawn: UObject | None = None
-_pools: list[UObject] = []
-_bounds: dict[int, tuple[float, float]] = {}
-_spreads: dict[str, tuple[UObject, float]] = {}
+_pawn: WeakPointer = WeakPointer()
+_pools: list[WeakPointer] = []
+_bounds: dict[str, tuple[float, float]] = {}
+_spreads: dict[str, tuple[WeakPointer, float]] = {}
 _spread_logged: set[str] = set()
-_recoil: dict[tuple[str, str], tuple[UObject, object]] = {}
+_recoil: dict[tuple[str, str], tuple[WeakPointer, object]] = {}
 _kick_logged: set[str] = set()
-_kick_writes: list[tuple[UObject, str, object]] = []
-_recoil_weapon: UObject | None = None
+_kick_writes: list[tuple[WeakPointer, str, object]] = []
+_recoil_weapon: WeakPointer = WeakPointer()
 _zoom_reapplied = False
 _logged = False
 _was_zoomed = False
@@ -253,13 +253,15 @@ def _bind(pc: UObject) -> list[UObject]:
     except Exception:
         return []
     if pawn is None:
-        _pawn = None
+        _pawn = WeakPointer()
         _pools = []
         return []
-    if pawn is _pawn and _pools:
-        return _pools
+    if pawn is _pawn() and _pools:
+        live = [p for ref in _pools if (p := ref()) is not None]
+        if live:
+            return live
 
-    _pawn = pawn
+    _pawn = WeakPointer(pawn)
     _pools = []
     try:
         health = pawn.HealthPool
@@ -282,9 +284,10 @@ def _bind(pc: UObject) -> list[UObject]:
                 except Exception:
                     continue
 
-    _pools = [pool for pool in candidates if _is_accuracy(pool)]
+    matched = [pool for pool in candidates if _is_accuracy(pool)]
+    _pools = [WeakPointer(pool) for pool in matched]
     if _logged:
-        return _pools
+        return matched
     _logged = True
     if health is not None:
         try:
@@ -294,27 +297,27 @@ def _bind(pc: UObject) -> list[UObject]:
         unrealsdk.logging.info(f"{LOG} HealthPool fields: {fields}")
     if manager is None:
         unrealsdk.logging.info(f"{LOG} No resource manager on this character.")
-        return _pools
+        return matched
     names = []
-    for pool in _pools:
+    for pool in matched:
         try:
             names.append(str(pool.Definition.Name))
         except Exception:
             names.append(_key(pool))
     unrealsdk.logging.info(
-        f"{LOG} Holding {len(_pools)} accuracy pool(s) on {_key(manager)}: {names}",
+        f"{LOG} Holding {len(matched)} accuracy pool(s) on {_key(manager)}: {names}",
     )
-    return _pools
+    return matched
 
 
 def _hold_accuracy_pool(pc: UObject) -> None:
     for pool in _bind(pc):
-        pool_id = id(pool)
-        if pool_id not in _bounds:
+        pool_key = _key(pool)
+        if pool_key not in _bounds:
             try:
-                _bounds[pool_id] = (float(pool.MinValue), float(pool.MaxValue))
+                _bounds[pool_key] = (float(pool.MinValue), float(pool.MaxValue))
             except Exception:
-                _bounds[pool_id] = (0.0, 0.0)
+                _bounds[pool_key] = (0.0, 0.0)
         try:
             # Write only when the game has changed the value. A write every
             # frame keeps the resource system rebuilding the weapon.
@@ -345,7 +348,7 @@ def _hold_weapon_spread(weapon: UObject | None) -> None:
         return
     token = _key(weapon)
     if token not in _spreads:
-        _spreads[token] = (weapon, float(current))
+        _spreads[token] = (WeakPointer(weapon), float(current))
     if current == 0.0:
         return
     try:
@@ -358,7 +361,10 @@ def _hold_weapon_spread(weapon: UObject | None) -> None:
 
 
 def _restore_spreads() -> None:
-    for weapon, original in list(_spreads.values()):
+    for ref, original in list(_spreads.values()):
+        weapon = ref()
+        if weapon is None:
+            continue
         try:
             weapon.Spread = original
         except Exception:
@@ -367,8 +373,11 @@ def _restore_spreads() -> None:
 
 
 def _release_sway() -> None:
-    for pool in _pools:
-        saved = _bounds.get(id(pool))
+    for ref in _pools:
+        pool = ref()
+        if pool is None:
+            continue
+        saved = _bounds.get(_key(pool))
         if saved is None:
             continue
         try:
@@ -468,7 +477,7 @@ def _flatten_curve(target: UObject, name: str) -> str | None:
             saved.append(
                 (float(point.OutVal), float(point.ArriveTangent), float(point.LeaveTangent)),
             )
-        _recoil[token] = (target, ("curve", saved))
+        _recoil[token] = (WeakPointer(target), ("curve", saved))
     for point in points:
         point.OutVal = 0.0
         point.ArriveTangent = 0.0
@@ -523,7 +532,7 @@ def _zero_impulse_effects(owner: UObject) -> list[str]:
                 continue
             token = (_key(owner), f"{list_name}[{index}]")
             if token not in _recoil:
-                _recoil[token] = (owner, ("effect", list_name, index, constant, scale))
+                _recoil[token] = (WeakPointer(owner), ("effect", list_name, index, constant, scale))
             modifier.BaseValueConstant = 0.0
             modifier.BaseValueScaleConstant = 0.0
             effect.BaseModifierValue = modifier
@@ -584,8 +593,8 @@ def _hold_recoil(pc: UObject) -> None:
                 continue
             token = (_key(target), name)
             if token not in _recoil:
-                _recoil[token] = (target, current)
-            _kick_writes.append((target, name, cleared))
+                _recoil[token] = (WeakPointer(target), current)
+            _kick_writes.append((WeakPointer(target), name, cleared))
             if current == cleared:
                 continue
             try:
@@ -619,7 +628,10 @@ def _hold_recoil(pc: UObject) -> None:
 
 def _maintain_recoil() -> None:
     """Re-apply only the plain numbers. Curves and parts were set once."""
-    for target, name, cleared in _kick_writes:
+    for ref, name, cleared in _kick_writes:
+        target = ref()
+        if target is None:
+            continue
         try:
             if getattr(target, name) != cleared:
                 setattr(target, name, cleared)
@@ -629,7 +641,10 @@ def _maintain_recoil() -> None:
 
 def _restore_recoil_now(_pc: UObject | None = None) -> None:
     global _zoom_reapplied, _recoil_weapon
-    for (_key_name, name), (target, original) in list(_recoil.items()):
+    for (_key_name, name), (ref, original) in list(_recoil.items()):
+        target = ref()
+        if target is None:
+            continue
         if isinstance(original, tuple) and original and original[0] == "curve":
             _restore_curve(target, name, original[1])
             continue
@@ -653,7 +668,7 @@ def _restore_recoil_now(_pc: UObject | None = None) -> None:
             continue
     _recoil.clear()
     _kick_writes.clear()
-    _recoil_weapon = None
+    _recoil_weapon = WeakPointer()
     _zoom_reapplied = False
 
 
@@ -733,7 +748,7 @@ def _apply(pc: UObject | None) -> None:
         return
     _was_zoomed = True
     if not _enabled(remove_recoil):
-        if _recoil_weapon is not None:
+        if _recoil_weapon() is not None:
             _restore_recoil_now(pc)
         return
     try:
@@ -743,10 +758,10 @@ def _apply(pc: UObject | None) -> None:
     if weapon is None:
         return
     # dir() and part rewrites are once per equipped gun, not once per frame.
-    if weapon is not _recoil_weapon:
+    if weapon is not _recoil_weapon():
         _kick_writes.clear()
         _hold_recoil(pc)  # type: ignore[arg-type]
-        _recoil_weapon = weapon
+        _recoil_weapon = WeakPointer(weapon)
         return
     _maintain_recoil()
 
@@ -1027,7 +1042,7 @@ def on_enable() -> None:
     global _logged, _pawn, _pools, _was_zoomed, _zoom_reapplied, _recoil_weapon
     global _local_zoomed, _client_pin_logged
     _logged = False
-    _pawn = None
+    _pawn = WeakPointer()
     _pools = []
     _bounds.clear()
     _spreads.clear()
@@ -1035,7 +1050,7 @@ def on_enable() -> None:
     _recoil.clear()
     _kick_writes.clear()
     _kick_logged.clear()
-    _recoil_weapon = None
+    _recoil_weapon = WeakPointer()
     _zoom_reapplied = False
     _was_zoomed = False
     _local_zoomed = False
@@ -1048,7 +1063,7 @@ def on_disable() -> None:
     _release_sway()
     _restore_spreads()
     _restore_recoil_now()
-    _pawn = None
+    _pawn = WeakPointer()
     _pools = []
     _was_zoomed = False
     _local_zoomed = False
