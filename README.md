@@ -24,9 +24,9 @@ Requires the [Willow2 Python SDK](https://github.com/bl-sdk/willow2-mod-manager)
 ## Changelog
 
 ### v4.8.2
-- Added a 100% Accuracy Weapon Types menu so the override can be limited to Snipers, Assault Rifle, SMG, Pistols, Shotguns, and Rocket Launchers
+- Added a 100% Accuracy Weapon Types menu so the override can be limited to Snipers, Assault Rifle, SMG, Pistols, Shotguns, and Rocket Launchers individually
 - Grayed out the weapon-types row while 100% Accuracy is off, including immediately after the spinner changes
-- Showed the mod name as Remove Scope Sway in the mod menu and description text
+- Improved the mod name in the mod menu (RemoveScopeSway > Remove Scope Sway)
 
 ### v4.8.1
 - Fixed a bug where turning off 100% Accuracy or disabling the mod mid-play could crash the game
